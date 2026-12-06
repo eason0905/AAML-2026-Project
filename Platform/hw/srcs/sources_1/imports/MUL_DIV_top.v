@@ -10,7 +10,14 @@ module MUL_DIV_top (
 
     output [31:0] MUL_DIV_out,
     output        MUL_done_o,
-    output        DIV_done_o
+    output        DIV_done_o,
+    // (Final Project, timing, v85) MUL_DIV_out in parts:
+    //   MUL_DIV_out == sel_div_o ? DIV_out_o : (MUL_high_o ? MUL_hi_o : MUL_lo_o)
+    output [31:0] MUL_hi_o,
+    output [31:0] MUL_lo_o,
+    output        MUL_high_o,
+    output [31:0] DIV_out_o,
+    output        sel_div_o
 );
 
     wire is_MUL = ~MUL_DIV_ctrl[2];
@@ -38,6 +45,8 @@ module MUL_DIV_top (
 
     assign MUL_DIV_out = sel_div ? DIV_out : MUL_out;
     assign MUL_done_o  = MUL_done;
+    assign DIV_out_o   = DIV_out;
+    assign sel_div_o   = sel_div;
     assign DIV_done_o  = DIV_done;
 
     DSP_Multiplier m_DSP_Multiplier(
@@ -50,7 +59,8 @@ module MUL_DIV_top (
         .MUL_DIV_ctrl(MUL_DIV_ctrl),
 
         .MUL_out(MUL_out),
-        .MUL_done(MUL_done)
+        .MUL_done(MUL_done),
+        .MUL_hi_o(MUL_hi_o), .MUL_lo_o(MUL_lo_o), .MUL_high_o(MUL_high_o)
     );
 
     SRTDivider m_SRTDivider(

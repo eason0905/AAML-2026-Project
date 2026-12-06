@@ -27,6 +27,13 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include <cstring>
+
+#include "fp_ops.h"  // Final Project: fast kernels / NPU DMA
+extern bool g_fp_cpu_dirty;   // Final Project: lazy NPU coherence (fp_npu.h)
+// Final Project: post table block of a masked QK^T (nullptr: more than 4 mask values)
+const void* fp_qk_post_block(const int8_t* table, const int8_t* mask, int n);
+#include "fp_plan.h"  // Final Project: graph plan (head split / merge without copies)
 
 namespace tflite {
 namespace {
@@ -258,6 +265,22 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     TransposeRowsColumnsImpl<float>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt8) {
+    {
+      RuntimeShape shape(tflite::micro::GetTensorShape(&tensor_in));
+      RuntimeShape transposed_shape(shape);
+      TransposeParams params;
+      const int rank = shape.DimensionsCount();
+      params.perm_count = rank;
+      for (int i = 0; i < rank - 2; ++i) params.perm[i] = i;
+      params.perm[rank - 2] = rank - 1;
+      params.perm[rank - 1] = rank - 2;
+      transposed_shape.SetDim(rank - 1, shape.Dims(rank - 2));
+      transposed_shape.SetDim(rank - 2, shape.Dims(rank - 1));
+      if (fp_transpose_int8(params, shape, tflite::micro::GetTensorData<int8_t>(&tensor_in),
+                            transposed_shape, tflite::micro::GetTensorData<int8_t>(tensor_out))) {
+        return kTfLiteOk;
+      }
+    }
     TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt16) {
@@ -476,6 +499,68 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
 
+  // Final Project: operands / output given as strided views of the [tokens][heads * depth]
+  // activations (graph plan); the plan only creates views the NPU supports.
+  {
+    FpView vl, vr, vo;
+    const bool hl = fp_plan_view(node->inputs->data[0], &vl);
+    const bool hr = fp_plan_view(node->inputs->data[1], &vr);
+    const bool ho = fp_plan_view(node->outputs->data[0], &vo);
+    FpPost pp;
+    const bool hp = fp_plan_post(node->outputs->data[0], &pp);
+    if (hl || hr || ho || hp) {
+      const int n = orig_lhs_shape.DimensionsCount();
+      TF_LITE_ENSURE(context, !adj_x && lhs->type == kTfLiteInt8 && op_data->quantization != nullptr &&
+                                  n >= 3 && orig_rhs_shape.DimensionsCount() == n);
+      int batches = 1;
+      for (int i = 0; i < n - 2; ++i) batches *= orig_lhs_shape.Dims(i);
+      // (the plan may need only the first rows of the output: token 0 of the last layer)
+      const int M = fp_plan_rows(node->outputs->data[0], orig_lhs_shape.Dims(n - 2)), K = orig_lhs_shape.Dims(n - 1);
+      const int N = adj_y ? orig_rhs_shape.Dims(n - 2) : orig_rhs_shape.Dims(n - 1);
+      const int rr = orig_rhs_shape.Dims(n - 2), rc = orig_rhs_shape.Dims(n - 1);
+      if (!hl) { vl.base = (int8_t*)lhs->data.data; vl.rstride = K; vl.bstride = M * K; }
+      if (!hr) { vr.base = (int8_t*)rhs->data.data; vr.rstride = rc; vr.bstride = rr * rc; }
+      if (!ho) { vo.base = output->data.int8; vo.rstride = N; vo.bstride = M * N; }
+      FullyConnectedParams op_params;
+      op_params.input_offset = -op_data->quantization->lhs_zero_point;
+      op_params.weights_offset = -op_data->quantization->rhs_zero_point;
+      op_params.output_offset = op_data->quantization->output_zero_point;
+      op_params.output_multiplier = op_data->quantization->output_multiplier;
+      op_params.output_shift = op_data->quantization->output_shift;
+      op_params.quantized_activation_min = op_data->quantization->output_activation_min;
+      op_params.quantized_activation_max = op_data->quantization->output_activation_max;
+      // attention output with the probabilities left in the lanes by the streamed softmax
+      FpPvJob pvj;
+      if (fp_plan_pv(node->outputs->data[0], &pvj)) {
+        TF_LITE_ENSURE(context, fp_bmm_pv(op_params, batches, M, K, N, vo, pvj));
+        return kTfLiteOk;
+      }
+      // post table block: 4 class tables + the class of every output column (mask value); built
+      // by fp_qk_post_block (sw/project/fp_kernels.cc), cached per table while the mask is the same
+      const void* post = nullptr;
+      if (hp) {
+        TF_LITE_ENSURE(context, pp.n == N && N <= 2048);
+        post = fp_qk_post_block(pp.table, pp.mask, N);
+      }
+      // attention scores streamed into the softmax (the SOFTMAX op is skipped by the plan)
+      FpSmgJob sj;
+      const bool smg = fp_plan_smg(node->outputs->data[0], &sj) && adj_y;
+      if (smg && post != nullptr && fp_bmm_smg(op_params, batches, M, K, N, vl, vr, post, sj)) return kTfLiteOk;
+      TF_LITE_ENSURE(context, fp_bmm_view(op_params, batches, M, K, N, adj_y, vl, vr, vo, post));
+      if (hp && post == nullptr) {
+        // more than 4 distinct mask values: apply the table on the CPU
+        int8_t* o = vo.base;
+        for (int b = 0; b < batches; ++b)
+          for (int m = 0; m < M; ++m) {
+            int8_t* row = o + b * vo.bstride + m * vo.rstride;
+            for (int j = 0; j < N; ++j) row[j] = pp.table[256 * (uint8_t)pp.mask[j] + (uint8_t)row[j]];
+          }
+      }
+      if (smg) fp_bmm_smg_softmax(batches, M, N, vo, sj);   // fallback: the skipped softmax here
+      return kTfLiteOk;
+    }
+  }
+
   // Compress BatchMatMul when third from last RHS dimension is one.
   int32_t rhs_dims_count = orig_rhs_shape.DimensionsCount();
   int32_t lhs_dims_count = orig_lhs_shape.DimensionsCount();
@@ -498,6 +583,35 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       orig_rhs_shape.ReplaceWith(tmp_r.DimensionsCount(), tmp_r.DimsData());
       rhs_dims_count = orig_rhs_shape.DimensionsCount();
       lhs_dims_count = orig_lhs_shape.DimensionsCount();
+    }
+  }
+
+  // Final Project: int8 lhs [.., M, K] x rhs [.., K, N] on the NPU without transposing rhs
+  if (lhs->type == kTfLiteInt8 && !adj_x && !adj_y && op_data->quantization != nullptr &&
+      lhs_dims_count == rhs_dims_count && lhs_dims_count >= 2) {
+    bool same_batch = true;
+    int batches = 1;
+    for (int i = 0; i < lhs_dims_count - 2; ++i) {
+      same_batch = same_batch && orig_lhs_shape.Dims(i) == orig_rhs_shape.Dims(i);
+      batches *= orig_lhs_shape.Dims(i);
+    }
+    const int M = orig_lhs_shape.Dims(lhs_dims_count - 2);
+    const int K = orig_lhs_shape.Dims(lhs_dims_count - 1);
+    const int N = orig_rhs_shape.Dims(rhs_dims_count - 1);
+    if (same_batch && orig_rhs_shape.Dims(rhs_dims_count - 2) == K) {
+      FullyConnectedParams op_params;
+      op_params.input_offset = -op_data->quantization->lhs_zero_point;
+      op_params.weights_offset = -op_data->quantization->rhs_zero_point;
+      op_params.output_offset = op_data->quantization->output_zero_point;
+      op_params.output_multiplier = op_data->quantization->output_multiplier;
+      op_params.output_shift = op_data->quantization->output_shift;
+      op_params.quantized_activation_min = op_data->quantization->output_activation_min;
+      op_params.quantized_activation_max = op_data->quantization->output_activation_max;
+      if (fp_bmm_int8_kn(op_params, batches, M, K, N, tflite::micro::GetTensorData<int8_t>(lhs),
+                         tflite::micro::GetTensorData<int8_t>(rhs),
+                         tflite::micro::GetTensorData<int8_t>(output))) {
+        return kTfLiteOk;
+      }
     }
   }
 

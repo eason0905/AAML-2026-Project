@@ -10,6 +10,9 @@ module Frontend_top(
     input         resolve_is_branch_i,
     input         resolve_is_jump_i,
     input         resolve_taken_i,
+    // (v92) resolve_taken_i == resolve_taken_d_i[resolve_cmp_i] (Backend_top.v)
+    input  [2:0]  resolve_cmp_i,
+    input  [7:0]  resolve_taken_d_i,
     input  [31:0] resolve_pc_i,
     input  [31:0] resolve_target_i,
 
@@ -63,7 +66,9 @@ BTB #(.ENTRY_NUM(32)) m_btb (
     .update_pc_i       (resolve_pc_i),
     .update_target_i   (resolve_target_i),
     .update_is_jump_i  (resolve_is_jump_i),
-    .update_taken_i    (resolve_taken_i)
+    .update_taken_i    (resolve_taken_i),
+    .update_cmp_i      (resolve_cmp_i),
+    .update_taken_d_i  (resolve_taken_d_i)
 );
 
 // I_bus registers the PC of an accepted request for the returned instruction.

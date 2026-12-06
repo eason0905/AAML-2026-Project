@@ -169,9 +169,14 @@ module dcache_axiBus_bridge(
             wcs <= wns;
     end
 
+    // Final Project (timing): the 256-bit write data needs no reset (only qualified by WVALID);
+    // the reset net no longer drives these 256 flip-flops (recovery path)
+    always@(posedge aclk)begin
+        if(!(M_AXI_WVALID & M_AXI_WREADY) && wm_vld)
+            M_AXI_WDATA <= wm_data;
+    end
     always@(posedge aclk or negedge aresetn)begin
         if(!aresetn)begin
-            M_AXI_WDATA <= 0;
             M_AXI_WVALID <= 0;
             M_AXI_WLAST <= 0;
         end
@@ -183,7 +188,6 @@ module dcache_axiBus_bridge(
             else if(wm_vld)begin
                 M_AXI_WVALID <= 1;
                 M_AXI_WLAST <= 1;
-				M_AXI_WDATA <= wm_data;
             end  
         end
     end

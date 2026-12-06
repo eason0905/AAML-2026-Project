@@ -50,7 +50,11 @@ void model_io_print_profile(void) {
 
 size_t model_io_sample_count(void) {
   const ModelProfile* profile = active_profile();
-  return profile->sample_count == 0 ? 1 : profile->sample_count;
+  size_t n = profile->sample_count == 0 ? 1 : profile->sample_count;
+#ifdef FP_MAX_SAMPLES
+  if (n > FP_MAX_SAMPLES) n = FP_MAX_SAMPLES;   // development-only: run fewer samples
+#endif
+  return n;
 }
 
 void model_io_prepare_input(TfLiteTensor* input, size_t sample_index) {

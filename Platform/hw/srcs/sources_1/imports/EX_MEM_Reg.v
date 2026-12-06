@@ -63,6 +63,7 @@ module EX_MEM_Reg (
     ,output [31:0] inst_o
     ,output [31:0] rb_data_o
     ,output        mem_cacheable_o
+    ,output [ 1:0] mem_cacheable_x_o   // (Final Project, timing) copies of mem_cacheable_o, see MEM.v
 );
 
 PipelineRegister #(.WIDTH( 1)) r_pc_valid   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),    .data_o(pc_valid_o));
@@ -81,5 +82,21 @@ PipelineRegister #(.WIDTH(32)) r_mem_dwr    (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_inst       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i),        .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) r_rb_data    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rb_data_i),     .data_o(rb_data_o));
 PipelineRegister #(.WIDTH( 1)) r_mem_cacheable (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_cacheable_i), .data_o(mem_cacheable_o));
+
+// (Final Project, timing) two more copies of r_mem_cacheable (same clear / enable / data), kept as
+// separate flip-flops: MEM.v selects the low D-cache address bits with them
+(* dont_touch = "true" *) reg cach_x0, cach_x1;
+always @(posedge clk or negedge rst_n) begin
+    if (~rst_n) begin
+        cach_x0 <= 1'b0; cach_x1 <= 1'b0;
+    end else if (en) begin
+        if (clear) begin
+            cach_x0 <= 1'b0; cach_x1 <= 1'b0;
+        end else begin
+            cach_x0 <= mem_cacheable_i; cach_x1 <= mem_cacheable_i;
+        end
+    end
+end
+assign mem_cacheable_x_o = {cach_x1, cach_x0};
 
 endmodule

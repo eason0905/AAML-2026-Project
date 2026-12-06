@@ -28,7 +28,13 @@ module SDPBRAMD #(
     input wire [ADDR_WIDTH-1:0] waddr,
     input wire [31:0] din,
     input wire [ADDR_WIDTH-1:0] raddr,
-    output reg [31:0] dout
+    input wire same,              // (Final Project, timing) waddr == raddr, computed once by the parent
+    output reg [31:0] dout,
+    // (Final Project, timing, v84) the parts of dout: the block RAM output and the bypass registers
+    //   dout[8b+7:8b] == (byp_we_o[b] ? byp_din_o[8b+7:8b] : raw_o[8b+7:8b])
+    output wire [31:0] raw_o,
+    output wire [3:0] byp_we_o,
+    output wire [31:0] byp_din_o
 );
 
     localparam DEPTH = 1 << ADDR_WIDTH;
@@ -57,7 +63,7 @@ module SDPBRAMD #(
     reg [31:0] bypass_din;
     
     always @(posedge clk) begin
-        if (waddr == raddr) begin
+        if (same) begin
             bypass_we <= we;
             bypass_din <= din;
         end else begin
@@ -71,5 +77,8 @@ module SDPBRAMD #(
         dout[23:16] = bypass_we[2] ? bypass_din[23:16] : ram_dout[23:16];
         dout[31:24] = bypass_we[3] ? bypass_din[31:24] : ram_dout[31:24];
     end
+    assign raw_o = ram_dout;
+    assign byp_we_o = bypass_we;
+    assign byp_din_o = bypass_din;
 
 endmodule

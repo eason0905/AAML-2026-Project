@@ -36,9 +36,16 @@ wire full  = (count == DEPTH);
 wire accept = ~full | pop_i;
 wire valid  = ~empty;
 
-integer i;
-
 assign data_o = ram_q[rd_ptr];
+
+// Final Project (timing): the storage write does not depend on flush_i. On a flush the pointers
+// and the count are cleared, so an entry written in that cycle is never read: the behaviour is
+// unchanged, and the late flush signal (branch resolution) only drives the pointer registers.
+// The fetch controller stops fetching at count >= DEPTH - 2 with at most one fetch in flight, so a
+// push never meets a full queue: the storage write does not need the (late) pop / accept terms.
+always @(posedge clk_i) begin
+    if (push_i) ram_q[wr_ptr] <= data_i;
+end
 assign is_full = full;
 assign is_empty = empty;
 assign count_o = count;
@@ -48,9 +55,6 @@ always @(posedge clk_i or negedge rst_n) begin
         wr_ptr <= 0;
         rd_ptr <= 0;
         count  <= 0;
-        for (i = 0; i < DEPTH; i = i + 1) begin
-            ram_q[i] <= 0;
-        end
     end else if (flush_i)begin // flush
 		wr_ptr <= 0;
 		rd_ptr <= 0;
@@ -58,7 +62,6 @@ always @(posedge clk_i or negedge rst_n) begin
 	end else begin
         // Push
         if (accept && push_i) begin
-            ram_q[wr_ptr] <= data_i;
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 

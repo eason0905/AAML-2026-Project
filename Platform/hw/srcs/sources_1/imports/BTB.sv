@@ -29,7 +29,12 @@ module BTB #(
     input  logic [31:0] update_pc_i,
     input  logic [31:0] update_target_i,
     input  logic        update_is_jump_i,
-    input  logic        update_taken_i
+    input  logic        update_taken_i,
+    // (Final Project, timing, v92) the same decision for each of the eight values of the three raw
+    // compares of the branch unit, and those compares:
+    //   update_taken_i == update_taken_d_i[update_cmp_i]
+    input  logic [2:0]  update_cmp_i,
+    input  logic [7:0]  update_taken_d_i
 );
 
 localparam integer INDEX_WIDTH = $clog2(ENTRY_NUM);
@@ -99,6 +104,63 @@ always_comb begin
     end
 end
 
+// (Final Project, timing, v92) update_counter_d above is only the reference of the simulation check
+// now. update_taken_i is the last signal of the cycle (MEM result -> EX forward mux -> 32-bit
+// compare -> branch decision); the counter function and the jump select used to sit behind it, in
+// front of the data input of the counter RAM (the worst path of the 110 MHz build of v89). The
+// write data is now prepared for both outcomes from registers and the entry that is read by
+// update_index (ctr_w_t / ctr_w_n), then for each of the eight values of the raw compares
+// (ctr_w8), and selected by the compares in one mux. Same data in the same cycle as before.
+function automatic logic [1:0] ctr_next(input logic m, input logic [1:0] c, input logic t);
+    if (!m) ctr_next = t ? WEAKLY_TAKEN : STRONGLY_NOT_TAKEN;
+    else begin
+        case (c)
+            STRONGLY_NOT_TAKEN: ctr_next = t ? WEAKLY_NOT_TAKEN : STRONGLY_NOT_TAKEN;
+            WEAKLY_NOT_TAKEN:   ctr_next = t ? WEAKLY_TAKEN     : STRONGLY_NOT_TAKEN;
+            WEAKLY_TAKEN:       ctr_next = t ? STRONGLY_TAKEN   : WEAKLY_NOT_TAKEN;
+            default:            ctr_next = t ? STRONGLY_TAKEN   : WEAKLY_TAKEN;
+        endcase
+    end
+endfunction
+// (Final Project, timing, v97) In the 125 MHz build of v96 the late input of this mux was no longer
+// the compare of the branch unit but the tag compare of the entry: EX pc -> tag RAM -> 25-bit
+// compare -> update_entry_matches -> ctr_w_t / ctr_w_n -> ctr_w8 -> mux, 9 logic levels, the worst
+// path of that build. The raw result of the tag compare (upd_tag_eq) is now a select of the mux as
+// well: the write data is prepared for both of its values and for the eight values of the raw
+// compares (ctr_w16), with the rest of the match (a valid entry that is not a jump: upd_cand, two
+// early reads by the EX pc) on the data side.
+//   update_entry_matches == upd_cand && upd_tag_eq
+// Same data in the same cycle as before.
+(* keep = "true" *) wire upd_tag_eq = (tag_array[update_index] == update_tag);
+wire upd_cand = valid_array[update_index] && !is_jump_array[update_index];
+wire [1:0] ctr_w_t1 = update_is_jump_i ? WEAKLY_NOT_TAKEN
+                                       : ctr_next(upd_cand, counter_array[update_index], 1'b1);
+wire [1:0] ctr_w_n1 = update_is_jump_i ? WEAKLY_NOT_TAKEN
+                                       : ctr_next(upd_cand, counter_array[update_index], 1'b0);
+wire [1:0] ctr_w_t0 = update_is_jump_i ? WEAKLY_NOT_TAKEN
+                                       : ctr_next(1'b0, counter_array[update_index], 1'b1);
+wire [1:0] ctr_w_n0 = update_is_jump_i ? WEAKLY_NOT_TAKEN
+                                       : ctr_next(1'b0, counter_array[update_index], 1'b0);
+// (v98) update_cmp_i is the one compare of the instruction now, repeated in its three bits (0 or 7,
+// Backend_top.v resolve_cmp_o): the write data is prepared for the entries 0 and 7 of
+// update_taken_d_i only and selected by {tag match, bit 0 of update_cmp_i}, one LUT6 per bit (was
+// a 16:1 mux by {tag match, three compares}).
+(* keep = "true" *) wire [7:0] ctr_w4;
+assign ctr_w4[1:0] = update_taken_d_i[0] ? ctr_w_t0 : ctr_w_n0;     // no tag match, compare 0
+assign ctr_w4[3:2] = update_taken_d_i[7] ? ctr_w_t0 : ctr_w_n0;     // no tag match, compare 1
+assign ctr_w4[5:4] = update_taken_d_i[0] ? ctr_w_t1 : ctr_w_n1;     // tag match,    compare 0
+assign ctr_w4[7:6] = update_taken_d_i[7] ? ctr_w_t1 : ctr_w_n1;     // tag match,    compare 1
+wire [1:0] ctr_ws = {upd_tag_eq, update_cmp_i[0]};
+wire [1:0] ctr_w = ctr_w4[2*ctr_ws +: 2];
+`ifdef FP_FWD_SHADOW
+// simulation only: the write data and the decision against the original expressions, every cycle
+wire [1:0] ctr_w_ref = update_is_jump_i ? WEAKLY_NOT_TAKEN : update_counter_d;
+always @(posedge clk) if (rst_n && (ctr_w !== ctr_w_ref || update_taken_d_i[update_cmp_i] !== update_taken_i))
+    $display("V92 SHADOW MISMATCH t=%0t btb counter %b ref %b (en %b jump %b match %b old %b taken %b cmp %b d %b)",
+             $time, ctr_w, ctr_w_ref, update_en_i, update_is_jump_i, update_entry_matches,
+             counter_array[update_index], update_taken_i, update_cmp_i, update_taken_d_i);
+`endif
+
 integer entry;
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -106,13 +168,20 @@ always_ff @(posedge clk or negedge rst_n) begin
             valid_array[entry] <= 1'b0;
     end else if (update_en_i && (update_pc_i[1:0] == 2'b00)) begin
         valid_array[update_index]  <= 1'b1;
+    end
+end
+// (Final Project, area / timing) the payload arrays have no reset; written in a clocked block of
+// their own (same condition, never during reset) they map to LUT RAM instead of 1920 flip-flops
+// with 32:1 read multiplexers. An entry is only read after valid_array marks it written.
+always_ff @(posedge clk) begin
+    if (rst_n && update_en_i && (update_pc_i[1:0] == 2'b00)) begin
         is_jump_array[update_index] <= update_is_jump_i;
         tag_array[update_index]    <= update_tag;
         target_array[update_index] <= update_target_i;
         // The value is irrelevant for direct jumps, but initializing it keeps
         // the entry deterministic if its instruction type later changes.
-        counter_array[update_index] <= update_is_jump_i
-            ? WEAKLY_NOT_TAKEN : update_counter_d;
+        // (v92) was update_is_jump_i ? WEAKLY_NOT_TAKEN : update_counter_d
+        counter_array[update_index] <= ctr_w;
     end
 end
 

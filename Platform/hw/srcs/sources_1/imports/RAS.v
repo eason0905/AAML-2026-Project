@@ -39,7 +39,8 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
-    output wire [31:0] predict_pc_o
+    output wire [31:0] predict_pc_o,
+    output wire        predict_pre_o
 );
 
 localparam PTR_W = $clog2(DEPTH + 1);
@@ -55,14 +56,24 @@ wire rs1_is_link = (id_rs1 == 5'd1) | (id_rs1 == 5'd5);
 wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
-wire fire = en & ~clear;
+(* max_fanout = 32 *) wire fire = en & ~clear;   // (timing) replicated: clear comes late from EX
 
 assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
-assign predict_pc_o    = stack[sp - 1'b1];
+// (Final Project, timing, v67) the prediction without the fire term, for the ID clear
+// (PipelineCtrl.v): predict_valid_o == fire & predict_pre_o
+assign predict_pre_o = is_return & (sp != {PTR_W{1'b0}});
+// (Final Project, timing, v103) the read address sp - 1 is a register of its own (spm, the low
+// bits; DEPTH is a power of two): sp -> LUT -> stack address (32 LUT RAM loads) -> return check ->
+// EX_rfx_q failed in the 130 MHz build of v102 (-0.168). spm follows sp: reset (sp = 0) all ones,
+// push (sp + 1) sp, pop (sp - 1) spm - 1. For sp = 0 (no prediction) the value is not used.
+localparam SW = $clog2(DEPTH);
+reg [SW-1:0] spm;
+assign predict_pc_o    = stack[spm];
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
+        spm <= {SW{1'b1}};
     end else if (fire) begin
         if (is_call) begin
             // Silently saturate on overflow (deeper call nesting than
@@ -71,13 +82,27 @@ always @(posedge clk or negedge rst_n) begin
             // EX-verified flush -- a missed prediction opportunity, not a
             // correctness risk.
             if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
                 sp <= sp + 1'b1;
+                spm <= sp[SW-1:0];
             end
         end else if (is_return & (sp != {PTR_W{1'b0}})) begin
             sp <= sp - 1'b1;
+            spm <= spm - 1'b1;
         end
     end
 end
+
+// (Final Project, area) the stack has no reset; written in a clocked block of its own (same
+// condition as the push above, never during reset) it maps to LUT RAM instead of flip-flops
+always @(posedge clk) begin
+    if (rst_n && fire && is_call && sp != DEPTH[PTR_W-1:0])
+        stack[sp] <= id_pc_p4;
+end
+
+`ifdef FP_FWD_SHADOW
+// simulation only (v103), every cycle: the kept read address against sp - 1
+always @(posedge clk) if (rst_n && spm !== sp[SW-1:0] - 1'b1)
+    $display("V103 SHADOW MISMATCH t=%0t RAS read address %d sp %d", $time, spm, sp);
+`endif
 
 endmodule

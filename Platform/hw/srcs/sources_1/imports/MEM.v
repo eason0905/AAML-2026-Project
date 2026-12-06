@@ -57,6 +57,16 @@ module MEM
     ,input   [31:0]  reg_mem_data_wr_i
     ,input   [ 3:0]  reg_mem_mask_i
     ,input           reg_mem_cacheable_i // classified in Exec.v now, held by EX_MEM_Reg
+    ,input   [ 1:0]  reg_mem_cacheable_x_i // (Final Project, timing) two more copies of that register
+    // (Final Project, timing, v83) the value reg_mem_cacheable_i takes in the next cycle, split by
+    // the one late signal in it (EX's cacheable classification):
+    //   next = reg_cach_dsel_i ? reg_cach_d1_i : reg_cach_d0_i
+    ,input           reg_cach_dsel_i
+    ,input           reg_cach_d1_i
+    ,input           reg_cach_d0_i
+    // (Final Project, timing, v84) the result register of this stage (what WB gets when no load /
+    // cache-op response arrives): the WB result mux is built here, see wb_result_o
+    ,input   [31:0]  reg_result_i
 
     // ---- completion to WB -------------------------------------------------
     ,output  [31:0]  mem_writeback_value_o
@@ -80,7 +90,15 @@ module MEM
     ,output          mem_confirmed_hit_o
 
     // ---- dcache_pro.v -----------------------------------------------------
+    ,output  [31:0]  wb_result_o   // (v84) == mem_writeback_valid_o ? mem_writeback_value_o : reg_result_i
     ,output  [31:0]  dcache_daddr_o
+    // (Final Project, timing, v83) dcache_daddr_o[13:5] in parts, for the set-index muxes inside
+    // the D-cache: dcache_daddr_o[13:5] == (dcache_fsel_x_o[g] ? dcache_fidx_o : dcache_sidx_o)
+    // for every g (eight copies of one select register, one per array group of the D-cache)
+    ,output  [ 7:0]  dcache_fsel_x_o
+    ,output  [ 8:0]  dcache_fidx_o
+    ,output  [17:0]  dcache_ftag_o   // (v85) reg_mem_addr_i[31:14], for dcache_hit_f_i
+    ,output  [ 8:0]  dcache_sidx_o
     ,output  [31:0]  dcache_data_o
     ,output  [ 3:0]  dcache_mask_o
     ,output          dcache_req_rd_o
@@ -91,8 +109,16 @@ module MEM
     ,output          dcache_clean_all_o  // fence.i: level request, held until dcache_clean_done_i
     ,input           dcache_clean_done_i
     ,input   [31:0]  dcache_resp_data_i
+    // (Final Project, timing, v100) dcache_resp_data_i in parts, for the WB result:
+    //   dcache_resp_data_i[8b+7:8b] == (dcache_resp_be_i[b] ? dcache_resp_bd_i[8b+7:8b] : dcache_resp_raw_i[8b+7:8b])
+    ,input   [31:0]  dcache_resp_raw_i
+    ,input   [3:0]   dcache_resp_be_i
+    ,input   [31:0]  dcache_resp_bd_i
     ,input           dcache_resp_valid_i
     ,input           dcache_hit_i
+    // (Final Project, timing, v85) the D-cache's hit predictor evaluated for {dcache_ftag_o,
+    // dcache_fidx_o} = the line of reg_mem_addr_i
+    ,input           dcache_hit_f_i
 
     // ---- uncached path (AXI-Lite bridge) ----------------------------------
     ,output  [31:0]  cdma_addr_o
@@ -152,7 +178,8 @@ wire is_unaligned_half = (reg_mem_addr_i[1:0] == 2'b11) & (reg_mem_ctrl_i[2:0] =
 wire is_unaligned_word = (reg_mem_addr_i[1:0] != 2'b00) & (reg_mem_ctrl_i[2:0] == 3'b100); // lw/sw misaligned
 wire is_misaligned = is_unaligned_half | is_unaligned_word;
 
-wire dispatch_is_fast = req_p & is_plain_ldst & is_cacheable & ~is_misaligned;
+// (Final Project, timing) is_cacheable already includes is_plain_ldst & ~is_misaligned (Exec.v)
+wire dispatch_is_fast = req_p & is_cacheable;
 
 // ---- fence.i: whole-D-cache writeback, handled here instead of in lsu.v ----
 wire dispatch_is_fencei = req_p & (reg_mem_ctrl_i == 4'b0110);
@@ -256,7 +283,12 @@ end
 // in Backend_top.v) -- silently dropping them. Confirmed by simulation: the
 // held version does exactly this and loses a third back-to-back load's
 // result; the single-cycle pulse throttles to one admission per handoff.
-assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
+//
+// (Final Project, timing, v85) with dcache_hit_f_i, the same predictor evaluated for the line of
+// reg_mem_addr_i (a register) instead of the line of dcache_daddr_o (behind the address mux, whose
+// select starts at req_p): in a dispatch_is_fast cycle the mux selects reg_mem_addr_i in all three
+// address parts (mem_fast_hold and its copies are 1), so the two are equal whenever this is used.
+assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_f_i;
 
 // ---- request-side mux: fast path drives dcache_pro.v, holding the address
 // for the whole in-flight window (needed for a HIT specifically: dcache_pro's
@@ -267,7 +299,68 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
 wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
-assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
+// (Final Project, timing) the select of the address mux is the start of every D-cache path (set
+// index -> tag RAM -> compare, word offset -> read data) and used to be three registers with a
+// fanout above 100 each. The word-offset bits and the set-index bits now have their own copies
+// of the three registers (same next-state inputs as the originals, kept apart with dont_touch),
+// so each copy only drives a handful of mux LUTs next to it. Same value in every cycle.
+(* dont_touch = "true" *) reg req_p_x0, req_p_x1;
+(* dont_touch = "true" *) reg mfa_x0, mfa_x1;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) begin
+        req_p_x0 <= 1'b0; req_p_x1 <= 1'b0;
+    end else begin
+        req_p_x0 <= req_i; req_p_x1 <= req_i;
+    end
+end
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) begin
+        mfa_x0 <= 1'b0; mfa_x1 <= 1'b0;
+    end else if (dispatch_is_fast) begin
+        mfa_x0 <= 1'b1; mfa_x1 <= 1'b1;
+    end else if (mem_fast_active & dcache_resp_valid_i) begin
+        mfa_x0 <= 1'b0; mfa_x1 <= 1'b0;
+    end
+end
+wire mem_fast_hold_x0 = (req_p_x0 & reg_mem_cacheable_x_i[0]) | mfa_x0;   // word offset, bits [4:0]
+wire mem_fast_hold_x1 = (req_p_x1 & reg_mem_cacheable_x_i[1]) | mfa_x1;   // set index, bits [13:5]
+assign dcache_daddr_o[ 4: 0] = mem_fast_hold_x0 ? reg_mem_addr_i[ 4: 0] : mmu_dcache_addr[ 4: 0];
+assign dcache_daddr_o[13: 5] = mem_fast_hold_x1 ? reg_mem_addr_i[13: 5] : mmu_dcache_addr[13: 5];
+assign dcache_daddr_o[31:14] = mem_fast_hold    ? reg_mem_addr_i[31:14] : mmu_dcache_addr[31:14];
+// (Final Project, timing, v83) mem_fast_hold_x1 as a REGISTER (eight copies, kept apart with
+// dont_touch, one per array group of the D-cache): loaded with the value mem_fast_hold_x1 takes in
+// the next cycle,
+//     (next req_p_x1 & next cacheable flag) | next mfa_x1
+//   = (req_i & (reg_cach_dsel_i ? reg_cach_d1_i : reg_cach_d0_i)) | mfa_d
+// written as a select by reg_cach_dsel_i between its two halves (hx_d1 / hx_d0, kept as nets), so
+// the late signal (the classification of the address EX is computing) only passes one LUT. The
+// D-cache merges this select, the two address registers and its own state into one LUT per set
+// index bit (dcache_pro.v); the muxes above still give the same address to everything else.
+wire mfa_d = dispatch_is_fast ? 1'b1 : (mem_fast_active & dcache_resp_valid_i) ? 1'b0 : mem_fast_active;
+(* keep = "true" *) wire hx_d1 = (req_i & reg_cach_d1_i) | mfa_d;
+(* keep = "true" *) wire hx_d0 = (req_i & reg_cach_d0_i) | mfa_d;
+(* dont_touch = "true" *) reg [7:0] hx_q;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) hx_q <= 8'd0;
+    else        hx_q <= {8{reg_cach_dsel_i ? hx_d1 : hx_d0}};
+end
+assign dcache_fsel_x_o = hx_q;
+assign dcache_fidx_o   = reg_mem_addr_i[13:5];
+assign dcache_ftag_o   = reg_mem_addr_i[31:14];
+assign dcache_sidx_o   = mmu_dcache_addr[13:5];
+`ifdef FP_FWD_SHADOW
+// simulation only: every copy against the select of the mux above, in every cycle
+reg mem_shadow_err /* verilator public */;
+wire wb_sh_bad;                      // the WB result against the old formula (below)
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) mem_shadow_err <= 1'b0;
+    else if (hx_q != {8{mem_fast_hold_x1}} || wb_sh_bad ||
+             mem_confirmed_hit_o != (dispatch_is_fast & dcache_hit_i)) begin
+        if (!mem_shadow_err) $display("MEM SHADOW MISMATCH hx_q=%b exp=%b wb_bad=%b", hx_q, mem_fast_hold_x1, wb_sh_bad);
+        mem_shadow_err <= 1'b1;
+    end
+end
+`endif
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;
 assign dcache_req_rd_o = dispatch_is_fast ? reg_mem_rd_i   : mmu_dcache_rd;
@@ -306,4 +399,130 @@ assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :
 assign mem_writeback_value_o = mem_fast_active ? mem_fast_value_r    :
                                fencei_active   ? 32'b0               : lsu_writeback_value;
 
+// (Final Project, timing, v84 / v96 / v100) The WB result, == mem_writeback_valid_o ?
+// mem_writeback_value_o : reg_result_i, with the load data of the fast path entering as late as
+// possible. The block RAM outputs of the cache word (block RAM -> word / way select) are the late
+// signal; everything else is a register or a few LUTs behind registers:
+//   - wb_other: the result in every case but a fast-path response (LSU / fence.i response or this
+//     stage's own result register),
+//   - the read-during-write bypass of the cache word (dcache_resp_be_i / dcache_resp_bd_i),
+//   - mem_wbres (below): byte lanes and sign position from the registered mask / load type. All of
+//     the above is combined into early terms; a block RAM bit passes one LUT (byte lane, or the
+//     sign bit) and the LUT in front of the register -- for bits [31:16] only that LUT.
+// (v96) The parts are kept apart (kept nets, dont_touch on the per-byte select): in the 115 MHz
+// builds the sign bit was four LUT levels in front of the register, because the shared terms
+// (take, sign extension) had been factored out behind it.
+wire wb_fast_take = mem_fast_active & dcache_resp_valid_i;
+wire wb_slow_valid = ~mem_fast_active & (fencei_active ? dcache_clean_done_i : lsu_writeback_valid);
+(* keep = "true" *) wire [31:0] wb_other = wb_slow_valid ? (fencei_active ? 32'b0 : lsu_writeback_value) : reg_result_i;
+mem_wbres u_wbres (
+    .mask(reg_mem_mask_i), .ctrl(reg_mem_ctrl_i), .rd(reg_mem_rd_i), .take(wb_fast_take),
+    .r(dcache_resp_raw_i), .be(dcache_resp_be_i), .bd(dcache_resp_bd_i), .o(wb_other), .y(wb_result_o)
+);
+`ifdef FP_FWD_SHADOW
+// (v100) and the parts of the cache word against the cache word
+wire [31:0] wb_sh_e = {{8{dcache_resp_be_i[3]}}, {8{dcache_resp_be_i[2]}}, {8{dcache_resp_be_i[1]}}, {8{dcache_resp_be_i[0]}}};
+assign wb_sh_bad = wb_result_o != (mem_writeback_valid_o ? mem_writeback_value_o : reg_result_i) ||
+                   dcache_resp_data_i != ((wb_sh_e & dcache_resp_bd_i) | (~wb_sh_e & dcache_resp_raw_i));
+`endif
+
+endmodule
+
+// The WB result of MEM: y = take ? (load value of the fast path) : o, where the load value is the
+// case (mask) alignment of the cache word d followed by the lb / lh sign extension of MEM / lsu.v
+// (for every value of mask / ctrl / rd; checked against that text in simulation):
+//   [ 7: 0]  byte lane s7 of d
+//   [15: 8]  byte lane q15 of d (none for a byte) | sign of a signed lb
+//   [31:16]  d[31:16] for a word | sign of a signed lb / lh
+// (v100) The cache word comes in parts: byte b of d is be[b] ? bd : r, with r the block RAM outputs
+// (late) and be / bd the read-during-write bypass (registers). Per result byte everything but r is
+// combined first (kept nets):
+//   [ 7: 0]  y = e0 ? v0 : (lane s7 of r)                   e0: not the RAM (no take, or bypassed)
+//   [15: 8]  y = (k1 & lane q15 of r) | (xp1 & sign of r) | w1
+//   [31:16]  y = (k  & r)             | (xph & sign of r) | w
+// with k*: the RAM bits are taken, xp*: the sign bit of the RAM is taken, v0 / w*: the value of
+// all other cases (the other result, bypassed bytes, the sign bit of a bypassed byte). The sign
+// bit is picked from r by one 4:1 mux per result byte, the lane of byte 1 by one mux; each result
+// bit is then one LUT (mem_wbsel0 / mem_wbsel1, kept as modules so that nothing is factored out
+// across the boundary).
+module mem_wbres(
+    input  [3:0]  mask,
+    input  [3:0]  ctrl,
+    input         rd,
+    input         take,     // fast-path response in this cycle
+    input  [31:0] r,        // cache word: block RAM outputs
+    input  [3:0]  be,       // cache word: byte b comes from the bypass
+    input  [31:0] bd,       // cache word: bypass data
+    input  [31:0] o,        // the result in every other case
+    output [31:0] y
+);
+    wire sign = ctrl[3] & (ctrl[1:0] != 2'b11) & rd;
+    wire lb   = (ctrl[2:0] == 3'b001) & rd;
+    wire lh   = (ctrl[2:0] == 3'b010) & rd;
+    wire b0 = mask == 4'b0001, b1 = mask == 4'b0010, b2 = mask == 4'b0100, b3 = mask == 4'b1000;
+    wire h0 = mask == 4'b0011, h1 = mask == 4'b0110, h2 = mask == 4'b1100;
+    wire byt = b0 | b1 | b2 | b3;
+    wire [1:0] s7  = (b1 | h1) ? 2'd1 : (b2 | h2) ? 2'd2 : b3 ? 2'd3 : 2'd0;      // byte lane of bits [7:0]
+    wire [1:0] s15 = h1 ? 2'd2 : h2 ? 2'd3 : 2'd1;                               // byte lane of bits [15:8] of a half / word
+    wire [1:0] q15 = byt ? 2'd0 : s15;                                           // 0: none (a byte)
+    wire [1:0] sc  = lh ? s15 : s7;                                              // lane of the sign bit
+    wire       w   = ~(byt | h0 | h1 | h2);                                      // 4'b1111 and every other mask: the word as it is
+    wire       xb  = sign & lb;                                                  // signed lb: bits [15:8] |= sign
+    wire       xh  = sign & ((lh & ~byt) | lb);                                  // signed lb / lh: bits [31:16] |= sign
+    // the selects of the RAM bits
+    (* keep = "true" *) wire [1:0] s7_k  = s7;
+    (* keep = "true" *) wire [1:0] q15_k = q15;
+    (* keep = "true" *) wire [1:0] sc_k  = sc;
+    // the bypass at the positions the result uses
+    wire [7:0] bd0 = bd[7:0], bd1 = bd[15:8], bd2 = bd[23:16], bd3 = bd[31:24];
+    wire       be_s7 = s7[1] ? (s7[0] ? be[3] : be[2]) : (s7[0] ? be[1] : be[0]);
+    wire [7:0] bd_s7 = s7[1] ? (s7[0] ? bd3 : bd2) : (s7[0] ? bd1 : bd0);
+    wire       q_nz  = q15 != 2'd0;
+    wire       be_q  = q15[1] ? (q15[0] ? be[3] : be[2]) : be[1];
+    wire [7:0] bd_q  = q15[1] ? (q15[0] ? bd3 : bd2) : bd1;
+    wire       be_sc = sc[1] ? (sc[0] ? be[3] : be[2]) : (sc[0] ? be[1] : be[0]);
+    wire       bd_sg = sc[1] ? (sc[0] ? bd[31] : bd[23]) : (sc[0] ? bd[15] : bd[7]);
+    wire       sgb   = be_sc & bd_sg;                                              // the sign bit is bypassed, and set
+    // early terms (take, bypass, the other result)
+    (* keep = "true" *) wire       e0_k  = ~take | be_s7;
+    (* keep = "true" *) wire [7:0] v0_k  = take ? bd_s7 : o[7:0];
+    (* keep = "true" *) wire       k1_k  = take & q_nz & ~be_q;
+    (* keep = "true" *) wire       xp1_k = take & xb & ~be_sc;
+    (* keep = "true" *) wire [7:0] w1_k  = take ? (({8{q_nz & be_q}} & bd_q) | {8{xb & sgb}}) : o[15:8];
+    (* keep = "true" *) wire       k2_k  = take & w & ~be[2];
+    (* keep = "true" *) wire       k3_k  = take & w & ~be[3];
+    (* keep = "true" *) wire       xp2_k = take & xh & ~be_sc;
+    (* keep = "true" *) wire       xp3_k = take & xh & ~be_sc;
+    (* keep = "true" *) wire [7:0] w2_k  = take ? (({8{w & be[2]}} & bd2) | {8{xh & sgb}}) : o[23:16];
+    (* keep = "true" *) wire [7:0] w3_k  = take ? (({8{w & be[3]}} & bd3) | {8{xh & sgb}}) : o[31:24];
+    // the RAM bits: lane of byte 1, sign bit (bit 7 of the top byte lane of a lb / lh; one copy
+    // per result byte)
+    (* keep = "true" *) wire [7:0] l1_k = q15_k[1] ? (q15_k[0] ? r[31:24] : r[23:16]) : r[15:8];
+    wire sg1, sg2, sg3;
+    (* dont_touch = "true" *) mem_sgnmux u_sg1 (.s(sc_k), .b({r[31], r[23], r[15], r[7]}), .y(sg1));
+    (* dont_touch = "true" *) mem_sgnmux u_sg2 (.s(sc_k), .b({r[31], r[23], r[15], r[7]}), .y(sg2));
+    (* dont_touch = "true" *) mem_sgnmux u_sg3 (.s(sc_k), .b({r[31], r[23], r[15], r[7]}), .y(sg3));
+    (* dont_touch = "true" *) mem_wbsel0 u_b0 (.e(e0_k), .v(v0_k), .s(s7_k), .r(r), .y(y[7:0]));
+    (* dont_touch = "true" *) mem_wbsel1 u_b1 (.k(k1_k), .l(l1_k),     .xp(xp1_k), .sgn(sg1), .w(w1_k), .y(y[15:8]));
+    (* dont_touch = "true" *) mem_wbsel1 u_b2 (.k(k2_k), .l(r[23:16]), .xp(xp2_k), .sgn(sg2), .w(w2_k), .y(y[23:16]));
+    (* dont_touch = "true" *) mem_wbsel1 u_b3 (.k(k3_k), .l(r[31:24]), .xp(xp3_k), .sgn(sg3), .w(w3_k), .y(y[31:24]));
+endmodule
+
+// 4:1 mux of single bits
+module mem_sgnmux(input [1:0] s, input [3:0] b, output y);
+    assign y = b[s];
+endmodule
+
+// result byte 0: e ? v : byte lane s of r. Eight inputs per bit, written as two halves (lanes 0 / 1,
+// lanes 2 / 3; five inputs each) and the 2:1 mux between them (two LUTs and the MUXF7 of their
+// slice, or a LUT6 and a LUT3)
+module mem_wbsel0(input e, input [7:0] v, input [1:0] s, input [31:0] r, output [7:0] y);
+    wire [7:0] lo = e ? v : (s[0] ? r[15:8]  : r[7:0]);
+    wire [7:0] hi = e ? v : (s[0] ? r[31:24] : r[23:16]);
+    assign y = s[1] ? hi : lo;
+endmodule
+
+// result bytes 1 .. 3: (k & RAM bit) | (xp & RAM sign) | w        -- five inputs per bit
+module mem_wbsel1(input k, input [7:0] l, input xp, input sgn, input [7:0] w, output [7:0] y);
+    assign y = ({8{k}} & l) | {8{xp & sgn}} | w;
 endmodule

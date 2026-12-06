@@ -1741,6 +1741,12 @@
             "direction": "I",
             "left": "31",
             "right": "0"
+          },
+          "cache_flush_req": {
+            "direction": "O"
+          },
+          "cache_flush_ack": {
+            "direction": "I"
           }
         },
         "addressing": {
@@ -2090,6 +2096,12 @@
             "direction": "O",
             "left": "31",
             "right": "0"
+          },
+          "npu_flush_req": {
+            "direction": "I"
+          },
+          "npu_flush_ack": {
+            "direction": "O"
           }
         },
         "addressing": {
@@ -2281,6 +2293,12 @@
           "icache_axiBus_bridge_0/mem_addr"
         ]
       },
+      "CPU_0_npu_flush_ack": {
+        "ports": [
+          "CPU_0/npu_flush_ack",
+          "NPU_0/cache_flush_ack"
+        ]
+      },
       "CPU_0_npu_funct3": {
         "ports": [
           "CPU_0/npu_funct3",
@@ -2332,6 +2350,12 @@
         "ports": [
           "NPU_0/NPU_out",
           "CPU_0/npu_out"
+        ]
+      },
+      "NPU_0_cache_flush_req": {
+        "ports": [
+          "NPU_0/cache_flush_req",
+          "CPU_0/npu_flush_req"
         ]
       },
       "clk_in_1": {
@@ -2460,10 +2484,10 @@
           "icache_axiBus_bridge_0/aclk",
           "axi_uartlite_0/s_axi_aclk",
           "cpu_psr/slowest_sync_clk",
-          "CPU_0/clk",
           "jtag_axi_0/aclk",
-          "NPU_0/clk",
-          "smartconnect_0/aclk"
+          "smartconnect_0/aclk",
+          "CPU_0/clk",
+          "NPU_0/clk"
         ]
       },
       "mig_7series_0_ui_clk1": {

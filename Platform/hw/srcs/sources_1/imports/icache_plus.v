@@ -51,6 +51,15 @@ module icache_plus(
     assign cache_ofs = (cs == IDLE) ? ofs_i : mem_addr[4:0];
     
     reg wr_vld0, wr_vld1, vld_i;
+    // (Final Project, timing, v72) tag and valid are read one cycle ahead, into registers, exactly
+    // like the instruction words (BRAM): tag_0/1 and vld_0/1 belong to the index cache_idx had in the
+    // cycle before, which is sram_working_idx. They are only used through hit, in IDLE (the IDLE
+    // branch below, icache_rdy_o, and Fetch_ctrl's ibus_hit & ibus_ready with ibus_ready =
+    // icache_rdy_o for cache addresses), and hit needs sram_ready, i.e. idx_i == sram_working_idx.
+    //   tag  : written in the last cycle of UPDATE only; the read of that cycle is never used
+    //          (RECOMP follows), and RECOMP reads the same index again.
+    //   valid: written in RECOMP (index mem_addr[12:5]) and cleared by invalidate_i; the valid
+    //          register follows both (vld_block1bx256.v), so it is always the present value.
     
     always @(posedge clk or negedge rst_n) begin
         if(!rst_n) begin
@@ -107,6 +116,6 @@ module icache_plus(
     end
     
     fifo_block1bx256 f0(.clk(clk), .en(fifo_en), .index(cache_idx), .fifo(fifo));    
-    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
-    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
+    way_32Bx256 w0(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr0), .wr_vld(wr_vld0), .tag_i(cache_tag), .index(cache_idx), .index_vw(mem_addr[12:5]), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_0), .cpu_inst_o(cpu_inst_0), .vld_o(vld_0));
+    way_32Bx256 w1(.clk(clk), .rst_n(rst_n), .invalidate(invalidate_i), .write(wr1), .wr_vld(wr_vld1), .tag_i(cache_tag), .index(cache_idx), .index_vw(mem_addr[12:5]), .word_offset(cache_ofs[4:2]), .mem_data(mem_data), .vld_i(vld_i), .tag_o(tag_1), .cpu_inst_o(cpu_inst_1), .vld_o(vld_1));
 endmodule

@@ -81,7 +81,9 @@
         "M_AXI_RRESP": [ { "direction": "in", "size_left": "1", "size_right": "0", "driver_value": "0" } ],
         "M_AXI_RLAST": [ { "direction": "in", "driver_value": "0" } ],
         "M_AXI_RVALID": [ { "direction": "in", "driver_value": "0" } ],
-        "M_AXI_RREADY": [ { "direction": "out" } ]
+        "M_AXI_RREADY": [ { "direction": "out" } ],
+        "cache_flush_req": [ { "direction": "out" } ],
+        "cache_flush_ack": [ { "direction": "in" } ]
       },
       "interfaces": {
         "M_AXI": {

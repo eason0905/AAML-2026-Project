@@ -2,7 +2,12 @@ module Decode (
     input clk,
     input rst_n,
     input en,
+    input en2,                   // (v103) == en, a second copy: the instruction and valid registers
     input clear,
+    // (v98) clear == clear_t ? clear_c1 : clear_c0, see ID_Reg.v
+    input clear_t,
+    input clear_c1,
+    input clear_c0,
 
     input inst_valid_i,
 	
@@ -126,7 +131,11 @@ ID_Reg m_ID_Reg(
     .rst_n(rst_n),
 
     .en(en),
+    .en2(en2),
     .clear(clear),
+    .clear_t(clear_t),
+    .clear_c1(clear_c1),
+    .clear_c0(clear_c0),
 
     .pc_valid_i(inst_valid_i),
     .pc_p4_i(pc_p4_i),

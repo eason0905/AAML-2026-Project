@@ -71,7 +71,8 @@ endif
 ifeq ($(USE_SOFTWARE_CFU),1)
 DEFINES      += -DCFU_SOFTWARE_DEFINED
 endif
-COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-builtin \
+OPT_LEVEL ?= -O2   # (measured: -O2 is ~7K cycles faster per inference than -O3: smaller code, fewer I-cache misses)
+COMMON_FLAGS := $(ARCH_FLAGS) $(OPT_LEVEL) -g -ffunction-sections -fdata-sections -fno-builtin \
                 --param ggc-min-expand=0 --param ggc-min-heapsize=1024000 \
                 -MMD -MP
 CFLAGS        := $(COMMON_FLAGS) -std=c11
